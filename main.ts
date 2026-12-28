@@ -6,7 +6,10 @@ import fs from "fs";
 const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 const fileName = fs.readdirSync(inDir)[0];
-const data = fs.readFileSync(inDir + "/" + fileName);
+const fd = fs.openSync(inDir + "/" + fileName, "r");
+const data = Buffer.allocUnsafe(fs.fstatSync(fd).size);
+fs.readSync(fd, data, 0, data.length, 0);
+fs.closeSync(fd);
 const size = data.length;
 const outPath = outDir + "/" + fileName.replace(/\.in$/, ".out");
 
@@ -23,19 +26,27 @@ if (size >= 0x1000000) {
   fs.writeFileSync(outPath, keep.join("\n") + "\n", "latin1");
 } else {
   // Table entry: high byte = hash tag, low 24 bits = kept-line start + 1.
-  let capacity = 1024;
-  while (capacity < size / 4) capacity <<= 1;
+  let capacity = size < 262144 ? 1024 : 65536;
+  while (capacity < size / 16) capacity <<= 1;
   let table = new Uint32Array(capacity);
   let mask = capacity - 1;
   let growAt = (capacity * 3) >> 2;
   let entries = 0;
   let writePos = size;
 
+  const finalize = (acc) => {
+    acc ^= acc >>> 16;
+    acc = Math.imul(acc, 0x85ebca6b);
+    acc ^= acc >>> 13;
+    acc = Math.imul(acc, 0xc2b2ae35);
+    acc ^= acc >>> 16;
+    return acc >>> 0;
+  };
   const hashLine = (from, upto) => {
     let acc = 0x811c9dc5;
     for (let p = upto - 1; p >= from; p--) acc = Math.imul(acc ^ data[p], 0x01000193);
     acc = Math.imul(acc ^ (upto - from), 0x01000193);
-    return (acc ^ (acc >>> 15)) >>> 0;
+    return finalize(acc);
   };
 
   const growTable = () => {
@@ -68,7 +79,7 @@ if (size >= 0x1000000) {
     const lineStart = p + 1;
     const lineLen = lineEnd - lineStart;
     acc = Math.imul(acc ^ lineLen, 0x01000193);
-    const hashed = (acc ^ (acc >>> 15)) >>> 0;
+    const hashed = finalize(acc);
     const tag = hashed & 0xff000000;
 
     let slot = hashed & mask;
@@ -92,8 +103,15 @@ if (size >= 0x1000000) {
         const other = (entry & 0xffffff) - 1;
         if (other + lineLen < size && data[other + lineLen] === 10) {
           let equal = true;
-          for (let j = 0; j < lineLen; j++) {
-            if (data[other + j] !== data[lineStart + j]) { equal = false; break; }
+          let j = 0;
+          const stop4 = lineLen & ~3;
+          while (j < stop4) {
+            if (data.readUInt32LE(other + j) !== data.readUInt32LE(lineStart + j)) { equal = false; break; }
+            j += 4;
+          }
+          while (equal && j < lineLen) {
+            if (data[other + j] !== data[lineStart + j]) equal = false;
+            j++;
           }
           if (equal) break;
         }
