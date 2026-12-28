@@ -1,76 +1,106 @@
 import fs from "fs";
-const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-const name = fs.readdirSync(inputDir)[0];
-const buf = fs.readFileSync(inputDir + "/" + name);
-const n = buf.length;
 
-// Open-addressing table of lines already seen (walking from the end, so the
-// first sighting of a line is its last occurrence). Entries store start+1
-// (0 = empty), length and hash; collisions compare every byte.
-let cap = 1024;
-while (cap < n / 4) cap <<= 1;
-const mask = cap - 1;
-const starts = new Int32Array(cap);
-const lens = new Int32Array(cap);
-const hashes = new Uint32Array(cap);
+// Last-occurrence dedup, fastest-CPU style, after an Antigravity review:
+// one packed hash table, backward scan fused with hashing, kept lines
+// compacted into the tail of the input buffer in place.
+const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+const fileName = fs.readdirSync(inDir)[0];
+const data = fs.readFileSync(inDir + "/" + fileName);
+const size = data.length;
+const outPath = outDir + "/" + fileName.replace(/\.in$/, ".out");
 
-const keptStarts = [];
-const keptLens = [];
-
-let end = n - 1; // index of the final LF; line is [start, end)
-while (end >= 0) {
-  const lf = end === 0 ? -1 : buf.lastIndexOf(10, end - 1);
-  const start = lf + 1;
-  const len = end - start;
-
-  // Hash the line bytes, four at a time.
-  let h = (0x811c9dc5 ^ len) >>> 0;
-  let i = start;
-  const stop4 = start + (len & ~3);
-  while (i < stop4) {
-    h = Math.imul(h ^ buf.readUInt32LE(i), 0x01000193);
-    i += 4;
+if (size >= 0x1000000) {
+  // Packed table below addresses 24 bits; huge inputs take the plain path.
+  const all = data.toString("latin1").split("\n");
+  all.pop();
+  const seen = new Set();
+  const keep = [];
+  for (let k = all.length - 1; k >= 0; k--) {
+    if (!seen.has(all[k])) { seen.add(all[k]); keep.push(all[k]); }
   }
-  while (i < end) {
-    h = Math.imul(h ^ buf[i], 0x01000193);
-    i++;
-  }
-  h = (h ^ (h >>> 13)) >>> 0;
+  keep.reverse();
+  fs.writeFileSync(outPath, keep.join("\n") + "\n", "latin1");
+} else {
+  // Table entry: high byte = hash tag, low 24 bits = kept-line start + 1.
+  let capacity = 1024;
+  while (capacity < size / 4) capacity <<= 1;
+  let table = new Uint32Array(capacity);
+  let mask = capacity - 1;
+  let growAt = (capacity * 3) >> 2;
+  let entries = 0;
+  let writePos = size;
 
-  let slot = h & mask;
-  for (;;) {
-    const s = starts[slot];
-    if (s === 0) {
-      starts[slot] = start + 1;
-      lens[slot] = len;
-      hashes[slot] = h;
-      keptStarts.push(start);
-      keptLens.push(len);
-      break;
+  const hashLine = (from, upto) => {
+    let acc = 0x811c9dc5;
+    for (let p = upto - 1; p >= from; p--) acc = Math.imul(acc ^ data[p], 0x01000193);
+    acc = Math.imul(acc ^ (upto - from), 0x01000193);
+    return (acc ^ (acc >>> 15)) >>> 0;
+  };
+
+  const growTable = () => {
+    const old = table;
+    capacity <<= 1;
+    mask = capacity - 1;
+    growAt = (capacity * 3) >> 2;
+    table = new Uint32Array(capacity);
+    for (let k = 0; k < old.length; k++) {
+      const entry = old[k];
+      if (entry === 0) continue;
+      const at = (entry & 0xffffff) - 1;
+      let lfAt = at;
+      while (data[lfAt] !== 10) lfAt++;
+      const hashed = hashLine(at, lfAt);
+      let slot = hashed & mask;
+      while (table[slot] !== 0) slot = (slot + 1) & mask;
+      table[slot] = (hashed & 0xff000000) | (at + 1);
     }
-    if (hashes[slot] === h && lens[slot] === len) {
-      const other = s - 1;
-      let same = true;
-      for (let j = 0; j < len; j++) {
-        if (buf[other + j] !== buf[start + j]) { same = false; break; }
+  };
+
+  let lineEnd = size - 1;
+  while (lineEnd >= 0) {
+    let acc = 0x811c9dc5;
+    let p = lineEnd - 1;
+    while (p >= 0 && data[p] !== 10) {
+      acc = Math.imul(acc ^ data[p], 0x01000193);
+      p--;
+    }
+    const lineStart = p + 1;
+    const lineLen = lineEnd - lineStart;
+    acc = Math.imul(acc ^ lineLen, 0x01000193);
+    const hashed = (acc ^ (acc >>> 15)) >>> 0;
+    const tag = hashed & 0xff000000;
+
+    let slot = hashed & mask;
+    for (;;) {
+      const entry = table[slot];
+      if (entry === 0) {
+        if (entries >= growAt) {
+          growTable();
+          slot = hashed & mask;
+          while (table[slot] !== 0) slot = (slot + 1) & mask;
+        }
+        writePos -= lineLen + 1;
+        if (writePos !== lineStart) {
+          for (let j = lineLen; j >= 0; j--) data[writePos + j] = data[lineStart + j];
+        }
+        table[slot] = tag | (writePos + 1);
+        entries++;
+        break;
       }
-      if (same) break;
+      if ((entry & 0xff000000) === tag) {
+        const other = (entry & 0xffffff) - 1;
+        if (other + lineLen < size && data[other + lineLen] === 10) {
+          let equal = true;
+          for (let j = 0; j < lineLen; j++) {
+            if (data[other + j] !== data[lineStart + j]) { equal = false; break; }
+          }
+          if (equal) break;
+        }
+      }
+      slot = (slot + 1) & mask;
     }
-    slot = (slot + 1) & mask;
+    lineEnd = p;
   }
-  end = lf;
+  fs.writeFileSync(outPath, data.subarray(writePos));
 }
-
-// Kept lines were collected back to front; copy them out in order.
-let total = 0;
-for (let i = 0; i < keptLens.length; i++) total += keptLens[i] + 1;
-const out = Buffer.allocUnsafe(total);
-let pos = 0;
-for (let i = keptStarts.length - 1; i >= 0; i--) {
-  const len = keptLens[i];
-  buf.copy(out, pos, keptStarts[i], keptStarts[i] + len);
-  pos += len;
-  out[pos++] = 10;
-}
-fs.writeFileSync(outputDir + "/" + name.replace(".in", ".out"), out);
