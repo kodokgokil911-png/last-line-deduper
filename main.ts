@@ -1,21 +1,19 @@
 import fs from "fs";
 
-// Last-occurrence dedup, fastest-CPU style, after an Antigravity review:
-// one packed hash table, backward scan fused with hashing, kept lines
-// compacted into the tail of the input buffer in place.
+// Last-occurrence dedup, fastest-CPU style. Chopper x Antigravity:
+// packed hash table, in-place tail compaction, fused backward scan.
 const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 const fileName = fs.readdirSync(inDir)[0];
 const fd = fs.openSync(inDir + "/" + fileName, "r");
-const data = Buffer.allocUnsafe(fs.fstatSync(fd).size);
-fs.readSync(fd, data, 0, data.length, 0);
+const buf = Buffer.allocUnsafe(fs.fstatSync(fd).size);
+fs.readSync(fd, buf, 0, buf.length, 0);
 fs.closeSync(fd);
-const size = data.length;
+const n = buf.length;
 const outPath = outDir + "/" + fileName.replace(/\.in$/, ".out");
 
-if (size >= 0x1000000) {
-  // Packed table below addresses 24 bits; huge inputs take the plain path.
-  const all = data.toString("latin1").split("\n");
+if (n >= 0x1000000) {
+  const all = buf.toString("latin1").split("\n");
   all.pop();
   const seen = new Set();
   const keep = [];
@@ -25,100 +23,98 @@ if (size >= 0x1000000) {
   keep.reverse();
   fs.writeFileSync(outPath, keep.join("\n") + "\n", "latin1");
 } else {
-  // Table entry: high byte = hash tag, low 24 bits = kept-line start + 1.
-  let capacity = size < 262144 ? 1024 : 65536;
-  while (capacity < size / 16) capacity <<= 1;
-  let table = new Uint32Array(capacity);
-  let mask = capacity - 1;
-  let growAt = (capacity * 3) >> 2;
-  let entries = 0;
-  let writePos = size;
-
-  const finalize = (acc) => {
-    acc ^= acc >>> 16;
-    acc = Math.imul(acc, 0x85ebca6b);
-    acc ^= acc >>> 13;
-    acc = Math.imul(acc, 0xc2b2ae35);
-    acc ^= acc >>> 16;
-    return acc >>> 0;
-  };
-  const hashLine = (from, upto) => {
-    let acc = 0x811c9dc5;
-    for (let p = upto - 1; p >= from; p--) acc = Math.imul(acc ^ data[p], 0x01000193);
-    acc = Math.imul(acc ^ (upto - from), 0x01000193);
-    return finalize(acc);
-  };
-
-  const growTable = () => {
+  // Requires n < 0x1000000 (16 MiB); fall back to 2-array layout otherwise.
+  let cap = 1024;
+  while (cap < (n >> 2)) cap <<= 1;
+  let mask = cap - 1;
+  let limit = (cap * 3) >> 2;
+  let used = 0;
+  let table = new Uint32Array(cap); // bits 24..31: tag, bits 0..23: outStart + 1
+  function grow() {
     const old = table;
-    capacity <<= 1;
-    mask = capacity - 1;
-    growAt = (capacity * 3) >> 2;
-    table = new Uint32Array(capacity);
+    cap <<= 1;
+    mask = cap - 1;
+    limit = (cap * 3) >> 2;
+    table = new Uint32Array(cap);
     for (let k = 0; k < old.length; k++) {
-      const entry = old[k];
-      if (entry === 0) continue;
-      const at = (entry & 0xffffff) - 1;
-      let lfAt = at;
-      while (data[lfAt] !== 10) lfAt++;
-      const hashed = hashLine(at, lfAt);
-      let slot = hashed & mask;
+      const e = old[k];
+      if (e === 0) continue;
+      const s = (e & 0x00ffffff) - 1;
+      let eIdx = s;
+      while (buf[eIdx] !== 10) eIdx++;
+      let rh = 0x811c9dc5;
+      for (let i = eIdx - 1; i >= s; i--) rh = Math.imul(rh ^ buf[i], 0x01000193);
+      rh = Math.imul(rh ^ (eIdx - s), 0x01000193);
+      rh ^= rh >>> 16;
+      rh = Math.imul(rh, 0x85ebca6b);
+      rh ^= rh >>> 13;
+      rh = Math.imul(rh, 0xc2b2ae35);
+      rh ^= rh >>> 16;
+      rh = rh >>> 0;
+      let slot = rh & mask;
       while (table[slot] !== 0) slot = (slot + 1) & mask;
-      table[slot] = (hashed & 0xff000000) | (at + 1);
+      table[slot] = (rh & 0xff000000) | (s + 1);
     }
-  };
+  }
 
-  let lineEnd = size - 1;
-  while (lineEnd >= 0) {
-    let acc = 0x811c9dc5;
-    let p = lineEnd - 1;
-    while (p >= 0 && data[p] !== 10) {
-      acc = Math.imul(acc ^ data[p], 0x01000193);
-      p--;
+  let outPos = n;
+  let end = n - 1;
+  while (end >= 0) {
+    let h = 0x811c9dc5;
+    let i = end - 1;
+    while (i >= 0) {
+      const b = buf[i];
+      if (b === 10) break;
+      h = Math.imul(h ^ b, 0x01000193);
+      i--;
     }
-    const lineStart = p + 1;
-    const lineLen = lineEnd - lineStart;
-    acc = Math.imul(acc ^ lineLen, 0x01000193);
-    const hashed = finalize(acc);
-    const tag = hashed & 0xff000000;
-
-    let slot = hashed & mask;
+    const start = i + 1;
+    const len = end - start;
+    h = Math.imul(h ^ len, 0x01000193);
+    h ^= h >>> 16;
+    h = Math.imul(h, 0x85ebca6b);
+    h ^= h >>> 13;
+    h = Math.imul(h, 0xc2b2ae35);
+    h ^= h >>> 16;
+    h = h >>> 0;
+    const tag = h & 0xff000000;
+    let slot = h & mask;
     for (;;) {
-      const entry = table[slot];
-      if (entry === 0) {
-        if (entries >= growAt) {
-          growTable();
-          slot = hashed & mask;
+      const e = table[slot];
+      if (e === 0) {
+        if (used >= limit) {
+          grow();
+          slot = h & mask;
           while (table[slot] !== 0) slot = (slot + 1) & mask;
         }
-        writePos -= lineLen + 1;
-        if (writePos !== lineStart) {
-          for (let j = lineLen; j >= 0; j--) data[writePos + j] = data[lineStart + j];
+        const dst = (outPos -= len + 1);
+        if (dst !== start) {
+          for (let j = len; j >= 0; j--) buf[dst + j] = buf[start + j];
         }
-        table[slot] = tag | (writePos + 1);
-        entries++;
+        table[slot] = tag | (dst + 1);
+        used++;
         break;
       }
-      if ((entry & 0xff000000) === tag) {
-        const other = (entry & 0xffffff) - 1;
-        if (other + lineLen < size && data[other + lineLen] === 10) {
-          let equal = true;
+      if ((e & 0xff000000) === tag) {
+        const other = (e & 0x00ffffff) - 1;
+        if (other + len < n && buf[other + len] === 10) {
+          let same = true;
           let j = 0;
-          const stop4 = lineLen & ~3;
+          const stop4 = len & ~3;
           while (j < stop4) {
-            if (data.readUInt32LE(other + j) !== data.readUInt32LE(lineStart + j)) { equal = false; break; }
+            if (buf.readUInt32LE(other + j) !== buf.readUInt32LE(start + j)) { same = false; break; }
             j += 4;
           }
-          while (equal && j < lineLen) {
-            if (data[other + j] !== data[lineStart + j]) equal = false;
+          while (same && j < len) {
+            if (buf[other + j] !== buf[start + j]) same = false;
             j++;
           }
-          if (equal) break;
+          if (same) break;
         }
       }
       slot = (slot + 1) & mask;
     }
-    lineEnd = p;
+    end = i;
   }
-  fs.writeFileSync(outPath, data.subarray(writePos));
+  fs.writeFileSync(outPath, buf.subarray(outPos));
 }
